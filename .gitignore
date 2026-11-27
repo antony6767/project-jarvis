@@ -1,0 +1,14 @@
+# Virtual environment
+venv/
+
+# Secret environment variables
+.env
+
+# Python cache files
+__pycache__/
+*.py[cod]
+
+# Local JARVIS memory
+memory.json
+
+*.pyc
