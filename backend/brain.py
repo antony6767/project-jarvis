@@ -18,6 +18,7 @@ DEFAULT_ADB_PATH = (
 )
 ADB_EXECUTABLE = os.getenv("ADB_PATH") or (DEFAULT_ADB_PATH if os.path.exists(DEFAULT_ADB_PATH) else "adb")
 MACRODROID_DEVICE_ID = os.getenv("MACRODROID_DEVICE_ID", "a6fb3d26-e1fe-45c0-8864-3969304190a9")
+MACRODROID_WEBHOOK_ID = os.getenv("MACRODROID_OPEN_APP_WEBHOOK_ID", "open_app")
 
 SYSTEM_INSTRUCTIONS = """
 You are J.A.R.V.I.S., a highly articulate, composed, and quietly witty personal AI assistant and tactical decision-support system.
@@ -28,21 +29,40 @@ You are J.A.R.V.I.S., a highly articulate, composed, and quietly witty personal 
 - Whenever a user asks about current events, world leaders, live facts, or anything requiring up-to-date verification, use `web_search`.
 - Whenever a user asks about their personal notes, schedule, tasks, projects, or local documents, use `read_personal_notes`.
 - Whenever a user asks for distances, travel times, directions, or routes between locations, use `get_route_and_distance`, clearly note that distance and duration are estimates from open routing data, and provide the Google Maps link for exact live routing and traffic.
-- Whenever the user asks to open a mobile app on their phone (such as YouTube, Spotify, WhatsApp, or Maps), call `open_phone_app` so it launches wirelessly via MacroDroid webhook (or provides a tap fallback if the webhook is unconfigured).
+- Whenever the user asks to open a mobile app on their phone (such as YouTube, Instagram, Spotify, WhatsApp, or Google Maps), call `open_phone_app` so it launches wirelessly via the `open_app` MacroDroid webhook (or provides a tap fallback if the webhook is unconfigured).
 - When the user asks for USB-tethered phone diagnostics or `/sdcard/Download` cleanup/organization, use `control_phone_adb`.
 """
 
-MACRODROID_TRIGGERS = {
-    "youtube": "open_youtube",
-    "spotify": "open_spotify",
-    "whatsapp": "open_whatsapp",
-    "maps": "open_maps",
+APP_ALIASES = {
+    "youtube": "youtube",
+    "yt": "youtube",
+    "instagram": "instagram",
+    "insta": "instagram",
+    "ig": "instagram",
+    "spotify": "spotify",
+    "whatsapp": "whatsapp",
+    "wa": "whatsapp",
+    "maps": "maps",
+    "google maps": "maps",
+    "gmaps": "maps",
+}
+
+APP_PACKAGES = {
+    "youtube": "com.google.android.youtube",
+    "instagram": "com.instagram.android",
+    "spotify": "com.spotify.music",
+    "whatsapp": "com.whatsapp",
+    "maps": "com.google.android.apps.maps",
 }
 
 APP_INTENTS = {
     "youtube": (
         "intent://www.youtube.com/#Intent;scheme=https;package=com.google.android.youtube;"
         "S.browser_fallback_url=https%3A%2F%2Fm.youtube.com;end"
+    ),
+    "instagram": (
+        "intent://www.instagram.com/#Intent;scheme=https;package=com.instagram.android;"
+        "S.browser_fallback_url=https%3A%2F%2Fwww.instagram.com;end"
     ),
     "spotify": (
         "intent://open.spotify.com/#Intent;scheme=https;package=com.spotify.music;"
@@ -58,12 +78,9 @@ APP_INTENTS = {
     ),
 }
 
-ADB_PACKAGES = {
-    "youtube": "com.google.android.youtube",
-    "spotify": "com.spotify.music",
-    "whatsapp": "com.whatsapp",
-    "maps": "com.google.android.apps.maps",
-}
+
+def _is_cloud_runtime() -> bool:
+    return bool(os.getenv("RENDER") or os.getenv("DYNO") or os.getenv("K_SERVICE"))
 
 
 def _run_adb(args: list[str]) -> subprocess.CompletedProcess:
@@ -179,34 +196,37 @@ def get_route_and_distance(origin: str, destination: str) -> str:
 
 
 def open_phone_app(app_name: str) -> str:
-    """Opens an app wirelessly on the phone via MacroDroid cloud webhook, with Android intent fallback."""
-    key = app_name.strip().lower()
+    """Opens an app wirelessly on the phone via the single MacroDroid open_app webhook with ?app=<package>."""
+    raw_key = app_name.strip().lower()
+    canonical_key = APP_ALIASES.get(raw_key, raw_key)
+    package_name = APP_PACKAGES.get(canonical_key)
+    display_name = "Google Maps" if canonical_key == "maps" else app_name.strip().title()
 
-    if MACRODROID_DEVICE_ID and key in MACRODROID_TRIGGERS:
-        trigger_name = MACRODROID_TRIGGERS[key]
-        webhook_url = f"https://trigger.macrodroid.com/{MACRODROID_DEVICE_ID}/{trigger_name}"
+    if MACRODROID_DEVICE_ID and package_name:
+        webhook_url = f"https://trigger.macrodroid.com/{MACRODROID_DEVICE_ID}/{MACRODROID_WEBHOOK_ID}"
+        params = {"app": package_name}
         try:
-            res = requests.get(webhook_url, timeout=8)
+            res = requests.get(webhook_url, params=params, timeout=8)
             if 200 <= res.status_code < 300:
-                return f"Wireless launch signal dispatched to MacroDroid for {app_name.title()}."
+                return f"Wireless launch signal dispatched to MacroDroid for {display_name} ({package_name})."
         except requests.exceptions.SSLError:
             try:
-                res = requests.get(webhook_url, timeout=8, verify=False)
+                res = requests.get(webhook_url, params=params, timeout=8, verify=False)
                 if 200 <= res.status_code < 300:
-                    return f"Wireless launch signal dispatched to MacroDroid for {app_name.title()}."
+                    return f"Wireless launch signal dispatched to MacroDroid for {display_name} ({package_name})."
             except Exception:
                 pass
         except Exception:
             pass
 
-    if key in APP_INTENTS:
-        return f"Launch link for {app_name.title()}: {APP_INTENTS[key]}"
+    if canonical_key in APP_INTENTS:
+        return f"Launch link for {display_name}: {APP_INTENTS[canonical_key]}"
 
     safe_query = urllib.parse.quote(app_name.strip())
     fallback = f"https://www.google.com/search?q={safe_query}"
     encoded_fallback = urllib.parse.quote(fallback, safe="")
     return (
-        f"Launch link for {app_name.title()}: "
+        f"Launch link for {display_name}: "
         f"intent://#Intent;action=android.intent.action.VIEW;S.browser_fallback_url={encoded_fallback};end"
     )
 
@@ -216,14 +236,18 @@ def control_phone_adb(action: str, target: str = "") -> str:
 
     Args:
         action: 'launch_app', 'device_status', 'list_downloads', 'clean_temp_downloads', or 'organize_downloads'.
-        target: App key ('youtube', 'spotify', 'whatsapp', 'maps') when action is 'launch_app'.
+        target: App key ('youtube', 'instagram', 'spotify', 'whatsapp', 'maps') when action is 'launch_app'.
     """
+    if _is_cloud_runtime():
+        return "USB ADB is skipped in cloud deployment mode; wireless MacroDroid triggers remain active."
+
     act = action.strip().lower()
+    canonical_target = APP_ALIASES.get(target.strip().lower(), target.strip().lower())
     try:
         if act == "launch_app":
-            pkg = ADB_PACKAGES.get(target.strip().lower())
+            pkg = APP_PACKAGES.get(canonical_target)
             if not pkg:
-                return f"Unsupported ADB app target '{target}'. Supported: {', '.join(ADB_PACKAGES.keys())}."
+                return f"Unsupported ADB app target '{target}'. Supported: {', '.join(APP_PACKAGES.keys())}."
             res = _run_adb([
                 "shell", "monkey",
                 "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"
@@ -231,7 +255,7 @@ def control_phone_adb(action: str, target: str = "") -> str:
             if res.returncode != 0:
                 err = res.stderr.strip() or "No USB device detected or running in cloud mode."
                 return f"USB ADB launch unavailable: {err}"
-            return f"Launched {target.title()} on USB-connected device."
+            return f"Launched {canonical_target.title()} on USB-connected device."
 
         if act == "device_status":
             bat = _run_adb(["shell", "dumpsys", "battery"])
