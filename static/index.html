@@ -262,14 +262,25 @@
 
     let audioEnabled = true;
     let currentAudio = null;
+    let playbackToken = 0;
+
+    function stopPlayback() {
+      playbackToken += 1;
+      if (currentAudio) {
+        currentAudio.pause();
+        currentAudio.currentTime = 0;
+        currentAudio = null;
+      }
+      reactor.classList.remove("speaking");
+    }
 
     function toggleAudio() {
       audioEnabled = !audioEnabled;
       audioToggle.textContent = audioEnabled ? "AUDIO: ON" : "AUDIO: OFF";
       audioToggle.classList.toggle("active", audioEnabled);
-      if (!audioEnabled && currentAudio) {
-        currentAudio.pause();
-        reactor.classList.remove("speaking");
+      if (!audioEnabled) {
+        stopPlayback();
+        statusLabel.textContent = "SYSTEMS NOMINAL // AUDIO MUTED";
       }
     }
 
@@ -299,71 +310,261 @@
       return body;
     }
 
-    async function speakNeural(text) {
-      if (!audioEnabled) return;
-      if (currentAudio) currentAudio.pause();
-      try {
-        statusLabel.textContent = "SYNTHESIZING VOCAL STREAM...";
-        const res = await fetch("/speak", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text })
-        });
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        currentAudio = new Audio(url);
-        reactor.classList.add("speaking");
-        statusLabel.textContent = "TRANSMITTING AUDIO...";
-        currentAudio.onended = () => {
-          reactor.classList.remove("speaking");
-          statusLabel.textContent = "SYSTEMS NOMINAL // TAP CORE TO SPEAK";
-        };
-        await currentAudio.play();
-      } catch (e) {
-        reactor.classList.remove("speaking");
-        statusLabel.textContent = "SYSTEMS NOMINAL";
-      }
+    function splitIntoTokens(text) {
+      // Preserves whitespace/newlines so formatting stays intact while revealing word-by-word
+      return text.match(/\S+\s*/g) || [text];
     }
 
-    async function loadHistory() {
-      const res = await fetch("/history");
-      const data = await res.json();
-      logStream.innerHTML = "";
-      if (data.messages.length === 0) {
-        addLog("model", "All systems nominal, sir. Standing by for directives.");
-      } else {
-        data.messages.forEach(m => addLog(m.role, m.text));
+    function revealTokensGradually(replyNode, state, chunkText, durationMs, token) {
+      const tokens = splitIntoTokens(chunkText);
+      if (tokens.length === 0) return Promise.resolve();
+
+      return new Promise((resolve) => {
+        let index = 0;
+        const intervalMs = Math.max(35, Math.min(140, Math.floor(durationMs / tokens.length)));
+
+        const step = () => {
+          if (token !== playbackToken) {
+            resolve();
+            return;
+          }
+          if (index < tokens.length) {
+            state.revealedText += tokens[index];
+            index += 1;
+            replyNode.innerHTML = formatMessageHTML(state.revealedText);
+            logStream.scrollTop = logStream.scrollHeight;
+            setTimeout(step, intervalMs);
+          } else {
+            resolve();
+          }
+        };
+
+        step();
+      });
+    }
+
+    async function fetchSpeechBlob(text) {
+      const res = await fetch("/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text })
+      });
+      if (!res.ok) throw new Error("TTS request failed");
+      return await res.blob();
+    }
+
+    function playAudioBlob(blob, token) {
+      return new Promise((resolve) => {
+        if (!audioEnabled || token !== playbackToken) {
+          resolve({ played: false, durationMs: null });
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        currentAudio = audio;
+        let settled = false;
+
+        const finish = (played) => {
+          if (settled) return;
+          settled = true;
+          URL.revokeObjectURL(url);
+          if (currentAudio === audio) currentAudio = null;
+          resolve({
+            played,
+            durationMs: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration * 1000 : null
+          });
+        };
+
+        audio.onended = () => finish(true);
+        audio.onerror = () => finish(false);
+
+        audio.play().catch(() => finish(false));
+
+        // Safety timeout in case browser stalls onended
+        setTimeout(() => finish(true), 25000);
+      });
+    }
+
+    function extractSpeakableChunks(buffer, flush = false) {
+      const chunks = [];
+      let remaining = buffer;
+
+      // Split on sentence boundaries (. ! ? or newline), or mid-sentence commas after ~10 words
+      const boundaryRegex = /([.!?]+[\s\n]+|\n+|,\s+(?=(?:\S+\s+){9,}))/;
+      while (true) {
+        const match = remaining.match(boundaryRegex);
+        if (!match) break;
+        const cutIndex = match.index + match[0].length;
+        const piece = remaining.slice(0, cutIndex);
+        if (piece.trim()) chunks.push(piece);
+        remaining = remaining.slice(cutIndex);
       }
+
+      if (flush && remaining.trim()) {
+        chunks.push(remaining);
+        remaining = "";
+      }
+
+      return { chunks, remaining };
     }
 
     async function transmit(voiceText = null) {
-      const text = voiceText || cmdInput.value.trim();
+      const text = (voiceText ?? cmdInput.value).trim();
       if (!text) return;
-      cmdInput.value = "";
+      if (voiceText === null) cmdInput.value = "";
+
+      stopPlayback();
+      const myToken = playbackToken;
+
       addLog("user", text);
       statusLabel.textContent = "PROCESSING DIRECTIVE...";
-      const replyNode = addLog("model", "...");
+      const replyNode = addLog("model", "");
+
+      const state = { revealedText: "" };
+      const pendingAudioPromises = [];
+      const chunkQueue = [];
+      let streamFinished = false;
+      let workerRunning = false;
+
+      const enqueueChunk = (chunkText) => {
+        const cleanedForSpeech = chunkText.replace(/https?:\/\/\S+/g, "link provided on your screen").trim();
+        const audioPromise = (audioEnabled && cleanedForSpeech)
+          ? fetchSpeechBlob(cleanedForSpeech).catch(() => null)
+          : Promise.resolve(null);
+
+        pendingAudioPromises.push(audioPromise);
+        chunkQueue.push({ text: chunkText, audioPromise });
+        runConsumer();
+      };
+
+      const runConsumer = async () => {
+        if (workerRunning || myToken !== playbackToken) return;
+        workerRunning = true;
+
+        while (myToken === playbackToken) {
+          if (chunkQueue.length === 0) {
+            if (streamFinished) break;
+            await new Promise((r) => setTimeout(r, 40));
+            continue;
+          }
+
+          const item = chunkQueue.shift();
+          const wordCount = Math.max(1, item.text.trim().split(/\s+/).length);
+          const fallbackDurationMs = wordCount * 280; // ~215 WPM pacing
+
+          const blob = await item.audioPromise;
+          if (myToken !== playbackToken) break;
+
+          if (blob && audioEnabled) {
+            reactor.classList.add("speaking");
+            statusLabel.textContent = "TRANSMITTING AUDIO...";
+
+            const url = URL.createObjectURL(blob);
+            const audio = new Audio(url);
+            currentAudio = audio;
+
+            const audioDone = new Promise((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                URL.revokeObjectURL(url);
+                if (currentAudio === audio) currentAudio = null;
+                resolve();
+              };
+              audio.onended = finish;
+              audio.onerror = finish;
+              audio.play().catch(finish);
+              setTimeout(finish, 25000);
+            });
+
+            const estimatedDuration =
+              Number.isFinite(audio.duration) && audio.duration > 0
+                ? audio.duration * 1000
+                : fallbackDurationMs;
+
+            await Promise.all([
+              revealTokensGradually(replyNode, state, item.text, estimatedDuration, myToken),
+              audioDone
+            ]);
+          } else {
+            // Audio muted or unavailable: still reveal word-by-word smoothly
+            await revealTokensGradually(replyNode, state, item.text, fallbackDurationMs, myToken);
+          }
+        }
+
+        workerRunning = false;
+        if (streamFinished && chunkQueue.length === 0 && myToken === playbackToken) {
+          reactor.classList.remove("speaking");
+          statusLabel.textContent = "SYSTEMS NOMINAL // TAP CORE TO SPEAK";
+        }
+      };
 
       try {
-        const res = await fetch("/chat", {
+        const res = await fetch("/chat/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: text })
         });
-        const data = await res.json();
-        replyNode.innerHTML = formatMessageHTML(data.reply);
-        logStream.scrollTop = logStream.scrollHeight;
-        statusLabel.textContent = "SYSTEMS NOMINAL";
-        await speakNeural(data.reply);
+
+        if (!res.ok || !res.body) {
+          throw new Error("Stream response failed");
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = "";
+        let textBuffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          sseBuffer += decoder.decode(value, { stream: true });
+          const lines = sseBuffer.split("\n\n");
+          sseBuffer = lines.pop() || "";
+
+          for (const block of lines) {
+            const dataLine = block
+              .split("\n")
+              .find((l) => l.startsWith("data: "));
+            if (!dataLine) continue;
+
+            const rawData = dataLine.slice(6).trim();
+            if (rawData === "[DONE]") {
+              streamFinished = true;
+              break;
+            }
+
+            const parsed = JSON.parse(rawData);
+            if (parsed.chunk) {
+              textBuffer += parsed.chunk;
+              const extracted = extractSpeakableChunks(textBuffer, false);
+              textBuffer = extracted.remaining;
+              for (const c of extracted.chunks) {
+                enqueueChunk(c);
+              }
+            } else if (parsed.error) {
+              throw new Error(parsed.error);
+            }
+          }
+        }
+
+        if (textBuffer.trim()) {
+          enqueueChunk(textBuffer);
+        }
+        streamFinished = true;
+        runConsumer();
       } catch (e) {
+        stopPlayback();
         replyNode.textContent = "ERR: CORE UNREACHABLE.";
         statusLabel.textContent = "CONNECTION FAULT";
       }
     }
 
     async function wipeMemory() {
+      stopPlayback();
       await fetch("/reset", { method: "POST" });
-      if (currentAudio) currentAudio.pause();
       loadHistory();
     }
 

@@ -1,11 +1,12 @@
 import io
+import json
 import re
 import edge_tts
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from backend.brain import generate_reply, reset_memory, get_chat_history
+from backend.brain import generate_reply, generate_reply_stream, reset_memory, get_chat_history
 
 app = FastAPI(
     title="JARVIS Core API",
@@ -39,6 +40,28 @@ async def chat(request: ChatRequest):
         "reply": ai_reply,
         "status": "success"
     }
+
+@app.post("/chat/stream")
+async def chat_stream(request: ChatRequest):
+    def event_generator():
+        try:
+            for chunk in generate_reply_stream(request.message):
+                payload = json.dumps({"chunk": chunk})
+                yield f"data: {payload}\n\n"
+            yield "data: [DONE]\n\n"
+        except Exception as e:
+            err_payload = json.dumps({"error": str(e)})
+            yield f"data: {err_payload}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 @app.post("/speak")
 async def speak(request: SpeakRequest):

@@ -406,3 +406,21 @@ async def generate_reply(user_message: str) -> str:
         return reply_text
     except Exception as e:
         return f"JARVIS Brain Error: {str(e)}"
+
+def generate_reply_stream(user_message: str):
+    """Yields text chunks from Gemini in real time and persists full conversation history."""
+    if not settings.GEMINI_API_KEY or settings.GEMINI_API_KEY == "your_api_key_here":
+        yield "System Alert: GEMINI_API_KEY is missing or not configured in environment variables."
+        return
+
+    chunks: list[str] = []
+    try:
+        for chunk in chat_session.send_message_stream(user_message):
+            if chunk.text:
+                chunks.append(chunk.text)
+                yield chunk.text
+
+        reply_text = "".join(chunks) or "No response generated."
+        _save_history(user_message, reply_text)
+    except Exception as e:
+        yield f"JARVIS Brain Error: {str(e)}"
