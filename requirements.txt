@@ -5,3 +5,4 @@ duckduckgo-search
 edge-tts
 requests
 pydantic-settings
+libsql

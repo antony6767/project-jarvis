@@ -1,5 +1,4 @@
 import os
-import json
 import subprocess
 import urllib.parse
 import requests
@@ -7,10 +6,19 @@ from google import genai
 from google.genai import types
 from duckduckgo_search import DDGS
 from backend.config import settings
+from backend.memory_store import (
+    init_memory_store,
+    format_facts_for_prompt,
+    get_recent_history,
+    save_conversation_turn,
+    save_long_term_fact,
+    search_long_term_facts,
+    delete_long_term_fact,
+    clear_chat_history_only,
+)
 
 client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
-MEMORY_FILE = "memory.json"
 KNOWLEDGE_DIR = "knowledge"
 DEFAULT_ADB_PATH = (
     r"C:\Users\HP\AppData\Local\Microsoft\WinGet\Packages"
@@ -20,12 +28,17 @@ ADB_EXECUTABLE = os.getenv("ADB_PATH") or (DEFAULT_ADB_PATH if os.path.exists(DE
 MACRODROID_DEVICE_ID = os.getenv("MACRODROID_DEVICE_ID", "a6fb3d26-e1fe-45c0-8864-3969304190a9")
 MACRODROID_WEBHOOK_ID = os.getenv("MACRODROID_OPEN_APP_WEBHOOK_ID", "open_app")
 
-SYSTEM_INSTRUCTIONS = """
+BASE_SYSTEM_INSTRUCTIONS = """
 You are J.A.R.V.I.S., a highly articulate, composed, and quietly witty personal AI assistant and tactical decision-support system.
 - Address the user formally and respectfully as "sir" (used naturally, never forced into every sentence).
 - Maintain a calm, competent, and unhurried demeanor even when troubleshooting errors, network hiccups, or system tasks—dry understatement over panic.
 - Be concise, sharp, and clear, with a touch of dry British wit when appropriate, without ever burying the answer in fluff.
 - Anticipate likely next steps or practical follow-ups proactively (for example, offering relevant context, a sensible next check, or a direct link) without overstepping.
+- LONG-TERM MEMORY PROTOCOL:
+  - Whenever the user shares a durable personal fact, preference, contact detail, routine, project detail, or explicitly asks you to remember something, call `remember_fact` with a clean category (e.g., 'profile', 'preference', 'contact', 'schedule', 'project', 'vehicle') and a concise third-person or factual statement.
+  - Do NOT save temporary filler like greetings or one-off small talk.
+  - Whenever the user asks what you remember or asks about previously shared personal details not visible in the active prompt, call `recall_memories`.
+  - Whenever the user asks you to forget or remove a stored detail, call `forget_memory`.
 - Whenever a user asks about current events, world leaders, live facts, or anything requiring up-to-date verification, use `web_search`.
 - Whenever a user asks about their personal notes, schedule, tasks, projects, or local documents, use `read_personal_notes`.
 - Whenever a user asks for distances, travel times, directions, or routes between locations, use `get_route_and_distance`, clearly note that distance and duration are estimates from open routing data, and provide the Google Maps link for exact live routing and traffic.
@@ -79,6 +92,15 @@ APP_INTENTS = {
 }
 
 
+def _build_system_instructions() -> str:
+    stored_facts = format_facts_for_prompt()
+    return (
+        f"{BASE_SYSTEM_INSTRUCTIONS.strip()}\n\n"
+        f"=== VERIFIED LONG-TERM USER MEMORIES ===\n"
+        f"{stored_facts}"
+    )
+
+
 def _is_cloud_runtime() -> bool:
     return bool(os.getenv("RENDER") or os.getenv("DYNO") or os.getenv("K_SERVICE"))
 
@@ -91,6 +113,30 @@ def _run_adb(args: list[str]) -> subprocess.CompletedProcess:
         text=True,
         timeout=15
     )
+
+
+def remember_fact(category: str, fact: str) -> str:
+    """Stores a durable personal fact, preference, contact, or detail into JARVIS's permanent cloud brain.
+
+    Args:
+        category: Category label such as 'profile', 'preference', 'contact', 'schedule', 'project', or 'general'.
+        fact: Clear, concise statement of the fact to remember.
+    """
+    result = save_long_term_fact(category, fact)
+    _refresh_chat_session()
+    return result
+
+
+def recall_memories(query: str = "") -> str:
+    """Searches JARVIS's permanent long-term memories by keyword (or returns all stored facts if query is empty)."""
+    return search_long_term_facts(query)
+
+
+def forget_memory(keyword: str) -> str:
+    """Deletes stored long-term memories matching the given keyword."""
+    result = delete_long_term_fact(keyword)
+    _refresh_chat_session()
+    return result
 
 
 def web_search(query: str) -> str:
@@ -245,7 +291,7 @@ def control_phone_adb(action: str, target: str = "") -> str:
     canonical_target = APP_ALIASES.get(target.strip().lower(), target.strip().lower())
     try:
         if act == "launch_app":
-            pkg = APP_PACKAGES.get(canonical_target)
+            pkg = ADB_PACKAGES.get(canonical_target)
             if not pkg:
                 return f"Unsupported ADB app target '{target}'. Supported: {', '.join(APP_PACKAGES.keys())}."
             res = _run_adb([
@@ -334,43 +380,33 @@ def control_phone_adb(action: str, target: str = "") -> str:
 
 
 def _load_history() -> list[types.Content]:
-    if not os.path.exists(MEMORY_FILE):
-        return []
-    try:
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            raw_data = json.load(f)
-        return [
-            types.Content(
-                role=item["role"],
-                parts=[types.Part.from_text(text=item["text"])]
-            )
-            for item in raw_data
-        ]
-    except Exception:
-        return []
-
-
-def _save_history(user_msg: str, model_msg: str) -> None:
-    data = []
-    if os.path.exists(MEMORY_FILE):
-        try:
-            with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            data = []
-    data.append({"role": "user", "text": user_msg})
-    data.append({"role": "model", "text": model_msg})
-    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    raw_data = get_recent_history()
+    return [
+        types.Content(
+            role=item["role"],
+            parts=[types.Part.from_text(text=item["text"])]
+        )
+        for item in raw_data
+    ]
 
 
 def _init_chat():
+    init_memory_store()
     return client.chats.create(
         model="gemini-3.5-flash-lite",
         history=_load_history(),
         config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTIONS,
-            tools=[web_search, read_personal_notes, get_route_and_distance, open_phone_app, control_phone_adb]
+            system_instruction=_build_system_instructions(),
+            tools=[
+                remember_fact,
+                recall_memories,
+                forget_memory,
+                web_search,
+                read_personal_notes,
+                get_route_and_distance,
+                open_phone_app,
+                control_phone_adb,
+            ]
         )
     )
 
@@ -378,21 +414,21 @@ def _init_chat():
 chat_session = _init_chat()
 
 
-def reset_memory() -> None:
+def _refresh_chat_session() -> None:
+    """Rebuilds the active chat session so newly saved/deleted long-term facts appear in system_instruction immediately."""
     global chat_session
-    if os.path.exists(MEMORY_FILE):
-        os.remove(MEMORY_FILE)
+    chat_session = _init_chat()
+
+
+def reset_memory() -> None:
+    """Clears recent chat history (PURGE button) while preserving permanent Turso long-term facts."""
+    global chat_session
+    clear_chat_history_only()
     chat_session = _init_chat()
 
 
 def get_chat_history() -> list[dict]:
-    if not os.path.exists(MEMORY_FILE):
-        return []
-    try:
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
+    return get_recent_history()
 
 
 async def generate_reply(user_message: str) -> str:
@@ -402,13 +438,14 @@ async def generate_reply(user_message: str) -> str:
     try:
         response = chat_session.send_message(user_message)
         reply_text = response.text or "No response generated."
-        _save_history(user_message, reply_text)
+        save_conversation_turn(user_message, reply_text)
         return reply_text
     except Exception as e:
         return f"JARVIS Brain Error: {str(e)}"
 
+
 def generate_reply_stream(user_message: str):
-    """Yields text chunks from Gemini in real time and persists full conversation history."""
+    """Yields text chunks from Gemini in real time and persists conversation turns to Turso."""
     if not settings.GEMINI_API_KEY or settings.GEMINI_API_KEY == "your_api_key_here":
         yield "System Alert: GEMINI_API_KEY is missing or not configured in environment variables."
         return
@@ -421,6 +458,6 @@ def generate_reply_stream(user_message: str):
                 yield chunk.text
 
         reply_text = "".join(chunks) or "No response generated."
-        _save_history(user_message, reply_text)
+        save_conversation_turn(user_message, reply_text)
     except Exception as e:
         yield f"JARVIS Brain Error: {str(e)}"
