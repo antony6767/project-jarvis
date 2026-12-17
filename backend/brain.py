@@ -130,7 +130,7 @@ def remember_fact(category: str, fact: str) -> str:
 def recall_memories(query: str = "") -> str:
     """Searches JARVIS's permanent long-term memories by keyword (or returns all stored facts if query is empty)."""
     result = search_long_term_facts(query)
-    _refresh_chat_session()
+    print(f"[DEBUG RECALL] query='{query}' -> result='{result}'")
     return result
 
 
@@ -396,7 +396,7 @@ def _load_history() -> list[types.Content]:
 def _init_chat():
     init_memory_store()
     return client.chats.create(
-        model="gemini-2.5-flash-lite",
+        model="gemini-3.5-flash-lite",
         history=_load_history(),
         config=types.GenerateContentConfig(
             system_instruction=_build_system_instructions(),
