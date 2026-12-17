@@ -8,8 +8,6 @@ try:
 except ImportError:
     libsql = None
 
-TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "").strip()
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "").strip()
 FALLBACK_MEMORY_FILE = "memory.json"
 
 # In-memory caches for 0ms reads during live conversation
@@ -19,12 +17,19 @@ _initialized = False
 
 
 def _get_conn():
-    if not (libsql and TURSO_DATABASE_URL and TURSO_AUTH_TOKEN):
+    url = os.getenv("TURSO_DATABASE_URL", "").strip()
+    token = os.getenv("TURSO_AUTH_TOKEN", "").strip()
+    if not libsql:
+        print("[JARVIS Memory] ERROR: libsql package is NOT installed!")
         return None
-    return libsql.connect(
-        database=TURSO_DATABASE_URL,
-        auth_token=TURSO_AUTH_TOKEN,
-    )
+    if not url or not token:
+        print(f"[JARVIS Memory] ERROR: Missing env vars -> url={bool(url)}, token={bool(token)}")
+        return None
+    try:
+        return libsql.connect(database=url, auth_token=token)
+    except Exception as e:
+        print(f"[JARVIS Memory] ERROR: libsql.connect failed -> {e}")
+        return None
 
 
 def init_memory_store() -> None:
