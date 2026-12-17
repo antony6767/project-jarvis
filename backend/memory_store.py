@@ -187,8 +187,24 @@ def save_long_term_fact(category: str, fact: str) -> str:
 
 
 def search_long_term_facts(query: str = "") -> str:
-    """Searches stored long-term facts by keyword (returns all if query is empty)."""
-    facts = get_cached_facts()
+    """Searches stored long-term facts directly from Turso (with RAM fallback)."""
+    global _facts_cache
+    init_memory_store()
+
+    conn = _get_conn()
+    if conn is not None:
+        try:
+            rows = conn.execute(
+                "SELECT id, category, fact, updated_at FROM memories ORDER BY id ASC"
+            ).fetchall()
+            _facts_cache = [
+                {"id": r[0], "category": r[1], "fact": r[2], "updated_at": r[3]}
+                for r in rows
+            ]
+        except Exception as e:
+            print(f"[JARVIS Memory] Turso recall query error: {e}")
+
+    facts = list(_facts_cache)
     if not facts:
         return "No long-term memories are currently stored."
 
@@ -198,7 +214,9 @@ def search_long_term_facts(query: str = "") -> str:
         if not q or q in f["fact"].lower() or q in f["category"].lower()
     ]
     if not matches:
-        return f"No stored memories matched '{query}'."
+        # Return all stored facts if a narrow keyword didn't match, so JARVIS doesn't miss context
+        return "\n".join([f"- [{f['category']}] {f['fact']}" for f in facts])
+
     return "\n".join([f"- [{m['category']}] {m['fact']}" for m in matches])
 
 
