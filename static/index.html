@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>J.A.R.V.I.S. // TACTICAL HUD</title>
+  <link rel="icon" type="image/x-icon" href="/static/favicon.ico?v=3">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png?v=3">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=3">
   <style>
     :root {
       --bg: #03070c;
@@ -59,6 +62,14 @@
       letter-spacing: 2px;
       color: var(--cyan);
       font-weight: bold;
+    }
+    .hud-logo {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      object-fit: cover;
+      border: 1px solid var(--border);
+      flex-shrink: 0;
     }
 
     .hud-actions { display: flex; gap: 8px; }
@@ -229,7 +240,10 @@
 </head>
 <body>
   <header>
-    <div class="hud-title">MK-VII // J.A.R.V.I.S.</div>
+    <div class="hud-title">
+      <img src="/static/logo_source.jpg?v=3" alt="JARVIS Logo" class="hud-logo">
+      <span>MK-VII // J.A.R.V.I.S.</span>
+    </div>
     <div class="hud-actions">
       <button id="audio-toggle" class="hud-btn active" onclick="toggleAudio()">AUDIO: ON</button>
       <button class="hud-btn danger" onclick="wipeMemory()">PURGE</button>
@@ -311,7 +325,6 @@
     }
 
     function splitIntoTokens(text) {
-      // Preserves whitespace/newlines so formatting stays intact while revealing word-by-word
       return text.match(/\S+\s*/g) || [text];
     }
 
@@ -353,43 +366,10 @@
       return await res.blob();
     }
 
-    function playAudioBlob(blob, token) {
-      return new Promise((resolve) => {
-        if (!audioEnabled || token !== playbackToken) {
-          resolve({ played: false, durationMs: null });
-          return;
-        }
-        const url = URL.createObjectURL(blob);
-        const audio = new Audio(url);
-        currentAudio = audio;
-        let settled = false;
-
-        const finish = (played) => {
-          if (settled) return;
-          settled = true;
-          URL.revokeObjectURL(url);
-          if (currentAudio === audio) currentAudio = null;
-          resolve({
-            played,
-            durationMs: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration * 1000 : null
-          });
-        };
-
-        audio.onended = () => finish(true);
-        audio.onerror = () => finish(false);
-
-        audio.play().catch(() => finish(false));
-
-        // Safety timeout in case browser stalls onended
-        setTimeout(() => finish(true), 25000);
-      });
-    }
-
     function extractSpeakableChunks(buffer, flush = false) {
       const chunks = [];
       let remaining = buffer;
 
-      // Split on sentence boundaries (. ! ? or newline), or mid-sentence commas after ~10 words
       const boundaryRegex = /([.!?]+[\s\n]+|\n+|,\s+(?=(?:\S+\s+){9,}))/;
       while (true) {
         const match = remaining.match(boundaryRegex);
@@ -421,7 +401,6 @@
       const replyNode = addLog("model", "");
 
       const state = { revealedText: "" };
-      const pendingAudioPromises = [];
       const chunkQueue = [];
       let streamFinished = false;
       let workerRunning = false;
@@ -432,7 +411,6 @@
           ? fetchSpeechBlob(cleanedForSpeech).catch(() => null)
           : Promise.resolve(null);
 
-        pendingAudioPromises.push(audioPromise);
         chunkQueue.push({ text: chunkText, audioPromise });
         runConsumer();
       };
@@ -450,7 +428,7 @@
 
           const item = chunkQueue.shift();
           const wordCount = Math.max(1, item.text.trim().split(/\s+/).length);
-          const fallbackDurationMs = wordCount * 280; // ~215 WPM pacing
+          const fallbackDurationMs = wordCount * 280;
 
           const blob = await item.audioPromise;
           if (myToken !== playbackToken) break;
@@ -488,7 +466,6 @@
               audioDone
             ]);
           } else {
-            // Audio muted or unavailable: still reveal word-by-word smoothly
             await revealTokensGradually(replyNode, state, item.text, fallbackDurationMs, myToken);
           }
         }

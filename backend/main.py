@@ -1,6 +1,7 @@
 import io
 import json
 import re
+from pathlib import Path
 import edge_tts
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, StreamingResponse
@@ -8,13 +9,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from backend.brain import generate_reply, generate_reply_stream, reset_memory, get_chat_history
 
+BASE_DIR = Path(__file__).resolve().parent.parent  # C:\project-jarvis
+STATIC_DIR = BASE_DIR / "static"
+
 app = FastAPI(
     title="JARVIS Core API",
     description="Backend brain for Project JARVIS",
     version="0.4.0"
 )
 
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Crisp British male neural voice
 JARVIS_VOICE = "en-GB-RyanNeural"
@@ -27,7 +31,15 @@ class SpeakRequest(BaseModel):
 
 @app.get("/")
 async def serve_dashboard():
-    return FileResponse("static/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
+
+@app.get("/health", include_in_schema=False)
+async def health():
+    return {"status": "ok"}
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return FileResponse(STATIC_DIR / "favicon.ico", media_type="image/x-icon")
 
 @app.get("/history")
 async def history():
